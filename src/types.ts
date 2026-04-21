@@ -5,12 +5,24 @@ import { DataQuery } from '@grafana/schema';
 import { LogLevelRule } from './configuration/LogLevelRules/types';
 import { VictoriaLogsDatasource } from './datasource';
 
+/** Additional VictoriaLogs HTTP endpoints for federated log queries (merged with the main datasource URL). */
+export interface RemoteCluster {
+  name: string;
+  url: string;
+}
+
 export interface Options extends DataSourceJsonData {
   maxLines?: string;
   httpMethod?: string;
   customQueryParameters?: string;
   queryBuilderLimits?: QueryBuilderLimits;
   derivedFields?: DerivedFieldConfig[];
+  /** Extra VictoriaLogs clusters; instant log queries are merged and sorted globally. */
+  remoteClusters?: RemoteCluster[];
+  /** Display name for the main datasource URL in federated results (vl_cluster). Default: primary. */
+  primaryClusterName?: string;
+  /** If true, a failing cluster still returns partial results with a warning (default: strict / all-or-nothing). */
+  federatedPartialOk?: boolean;
   // alertmanager?: string;
   // keepCookies?: string[];
   // predefinedOperations?: string;
@@ -78,6 +90,8 @@ export interface Query extends DataQuery {
   isApplyExtraFiltersToRootQuery?: boolean;
   /** shows which format of data is used */
   format?: Format;
+  /** Backend-only: overrides datasource URL (e.g. log context after federated query). */
+  targetInstanceURL?: string;
 }
 
 export type VictoriaLogsQueryEditorProps = QueryEditorProps<VictoriaLogsDatasource, Query, Options>;

@@ -307,6 +307,34 @@ describe('VictoriaLogsDatasource', () => {
     });
   });
 
+  describe('filterQuery', () => {
+    it('should allow stream filters without LogsQL expr', () => {
+      expect(
+        ds.filterQuery({
+          refId: 'A',
+          expr: '',
+          streamFilters: [{ label: 'cluster', operator: 'in', values: ['dc1'] }],
+        } as Parameters<VictoriaLogsDatasource['filterQuery']>[0])
+      ).toBe(true);
+    });
+
+    it('should reject empty expr and no executable stream filters', () => {
+      expect(ds.filterQuery({ refId: 'A', expr: '' } as Parameters<VictoriaLogsDatasource['filterQuery']>[0])).toBe(
+        false
+      );
+    });
+
+    it('should reject when hidden', () => {
+      expect(
+        ds.filterQuery({
+          refId: 'A',
+          expr: 'x',
+          hide: true,
+        } as Parameters<VictoriaLogsDatasource['filterQuery']>[0])
+      ).toBe(false);
+    });
+  });
+
   describe('interpolateString', () => {
     it('should interpolate string with all and multi values', () => {
       const scopedVars = {};

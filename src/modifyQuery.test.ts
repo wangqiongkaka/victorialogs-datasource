@@ -137,6 +137,15 @@ describe('modifyQuery', () => {
         expect(result).toBe('foo: bar | sort by (_time) desc');
       });
 
+      it('should use only sort pipe when expr is empty (stream filters only)', () => {
+        const query = {
+          expr: '',
+          queryType: QueryType.Instant
+        } as Query;
+        const result = addSortPipeToQuery(query, CoreApp.Dashboard);
+        expect(result).toBe('sort by (_time) desc');
+      });
+
       it('should work in PanelEditor context', () => {
         const query = {
           expr: 'foo: bar',

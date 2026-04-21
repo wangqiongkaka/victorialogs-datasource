@@ -57,7 +57,9 @@ type Query struct {
 	QueryType          QueryType `json:"queryType"`
 	ExtraFilters       string    `json:"extraFilters"`
 	ExtraStreamFilters string    `json:"extraStreamFilters"`
-	TimezoneOffset     string    `json:"timezoneOffset"`
+	TimezoneOffset string `json:"timezoneOffset"`
+	// TargetInstanceURL, when set, overrides the datasource URL for this query only (e.g. log context routing).
+	TargetInstanceURL string `json:"targetInstanceURL"`
 	url                *url.URL
 	ForAlerting        bool `json:"-"`
 }

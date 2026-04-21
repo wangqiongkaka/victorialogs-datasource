@@ -63,6 +63,7 @@ func NewDatasource() *Datasource {
 	mux.HandleFunc("/select/logsql/stream_field_values", ds.VLAPIQuery)
 	mux.HandleFunc("/select/tenant_ids", ds.VLAPITenantIDs)
 	mux.HandleFunc("/vmui", ds.VMUIQuery)
+	mux.HandleFunc("/cluster-health", ds.ClusterHealthResource)
 	ds.CallResourceHandler = httpadapter.New(mux)
 	return &ds
 }
@@ -112,11 +113,30 @@ func newDatasourceInstance(ctx context.Context, settings backend.DataSourceInsta
 		return nil, err
 	}
 
+	var fedJSON struct {
+		RemoteClusters      []RemoteCluster `json:"remoteClusters"`
+		FederatedPartialOk  bool            `json:"federatedPartialOk"`
+		PrimaryClusterName  string          `json:"primaryClusterName"`
+	}
+	rawJSON := settings.JSONData
+	if len(rawJSON) == 0 {
+		rawJSON = []byte(`{}`)
+	}
+	if err := json.Unmarshal(rawJSON, &fedJSON); err != nil {
+		return nil, fmt.Errorf("failed to parse datasource JSONData: %w", err)
+	}
+	federatedEndpoints, err := buildFederatedEndpoints(settings.URL, fedJSON.PrimaryClusterName, fedJSON.RemoteClusters)
+	if err != nil {
+		return nil, fmt.Errorf("federated endpoints: %w", err)
+	}
+
 	return &DatasourceInstance{
 		settings:            dstSettings,
 		httpClient:          cl,
 		httpStreamingClient: strCl,
 		grafanaSettings:     grafanaSettings,
+		federatedEndpoints:  federatedEndpoints,
+		federatedPartialOk:  fedJSON.FederatedPartialOk,
 	}, nil
 }
 
@@ -173,6 +193,10 @@ type DatasourceInstance struct {
 	httpStreamingClient *http.Client
 	grafanaSettings     *GrafanaSettings
 	liveModeResponses   sync.Map
+
+	// federatedEndpoints is primary URL plus jsonData.remoteClusters (deduped). Len >= 1.
+	federatedEndpoints []clusterEndpoint
+	federatedPartialOk bool
 }
 
 type DataSourceInstanceSettings struct {
@@ -367,7 +391,20 @@ func getQueryFromRaw(data json.RawMessage, forAlerting bool) (*Query, error) {
 
 // datasourceQuery process the query to the datasource and returns the result.
 func (di *DatasourceInstance) datasourceQuery(ctx context.Context, q *Query, isStream bool) (io.ReadCloser, error) {
-	reqURL, err := q.getQueryURL(di.settings.URL, di.grafanaSettings.QueryParams)
+	baseURL := di.resolveQueryBaseURL(q)
+	return di.datasourceQueryWithURL(ctx, q, isStream, baseURL)
+}
+
+func (di *DatasourceInstance) resolveQueryBaseURL(q *Query) string {
+	if q.TargetInstanceURL != "" {
+		return q.TargetInstanceURL
+	}
+	return di.settings.URL
+}
+
+// datasourceQueryWithURL is like datasourceQuery but uses the given VictoriaLogs base URL.
+func (di *DatasourceInstance) datasourceQueryWithURL(ctx context.Context, q *Query, isStream bool, baseURL string) (io.ReadCloser, error) {
+	reqURL, err := q.getQueryURL(baseURL, di.grafanaSettings.QueryParams)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request URL: %w", err)
 	}
@@ -375,7 +412,7 @@ func (di *DatasourceInstance) datasourceQuery(ctx context.Context, q *Query, isS
 	var client *http.Client
 	if isStream {
 		client = di.httpStreamingClient
-		reqURL, err = q.queryTailURL(di.settings.URL, di.grafanaSettings.QueryParams)
+		reqURL, err = q.queryTailURL(baseURL, di.grafanaSettings.QueryParams)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request URL: %w", err)
 		}
@@ -436,6 +473,13 @@ func (di *DatasourceInstance) datasourceQuery(ctx context.Context, q *Query, isS
 
 // query sends a query to the datasource and returns the result.
 func (di *DatasourceInstance) query(ctx context.Context, q *Query) backend.DataResponse {
+	if di.shouldFederateInstant(q) {
+		return di.federatedInstantQuery(ctx, q)
+	}
+	if di.shouldFederateHits(q) {
+		return di.federatedHitsQuery(ctx, q)
+	}
+
 	r, err := di.datasourceQuery(ctx, q, false)
 	if err != nil {
 		return newResponseError(err, backend.StatusInternal)
@@ -462,6 +506,31 @@ func (di *DatasourceInstance) query(ctx context.Context, q *Query) backend.DataR
 	default:
 		return parseInstantResponse(r)
 	}
+}
+
+func (di *DatasourceInstance) shouldFederateInstant(q *Query) bool {
+	if q.TargetInstanceURL != "" {
+		return false
+	}
+	if len(di.federatedEndpoints) < 2 {
+		return false
+	}
+	switch q.QueryType {
+	case QueryTypeStats, QueryTypeStatsRange, QueryTypeHits:
+		return false
+	default:
+		return true
+	}
+}
+
+func (di *DatasourceInstance) shouldFederateHits(q *Query) bool {
+	if q.TargetInstanceURL != "" {
+		return false
+	}
+	if len(di.federatedEndpoints) < 2 {
+		return false
+	}
+	return q.QueryType == QueryTypeHits
 }
 
 func checkAlertingRequest(headers map[string]string) (bool, error) {
@@ -494,26 +563,29 @@ func (d *Datasource) CheckHealth(ctx context.Context, req *backend.CheckHealthRe
 		d.logger.Error("Error getting datasource instance", "err", err)
 		return res, nil
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s%s", strings.TrimRight(di.settings.URL, "/"), health), nil)
-	if err != nil {
-		return newHealthCheckErrorf("could not create request"), nil
-	}
-	resp, err := di.httpClient.Do(r)
-	if err != nil {
-		return newHealthCheckErrorf("request error"), nil
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			log.DefaultLogger.Error("check health: failed to close response body", "err", err.Error())
+
+	var lines []string
+	var primaryErr error
+	for i, ep := range di.federatedEndpoints {
+		err := checkClusterHTTPEndpoint(ctx, di, ep.URL)
+		if err != nil {
+			lines = append(lines, fmt.Sprintf("%s (%s): %v", ep.Name, ep.URL, err))
+			if i == 0 {
+				primaryErr = err
+			}
+		} else {
+			lines = append(lines, fmt.Sprintf("%s (%s): OK", ep.Name, ep.URL))
 		}
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return newHealthCheckErrorf("got response code %d", resp.StatusCode), nil
 	}
-	return &backend.CheckHealthResult{
-		Status:  backend.HealthStatusOk,
-		Message: "Data source is working",
-	}, nil
+	msg := strings.Join(lines, "\n")
+	if primaryErr != nil {
+		res.Status = backend.HealthStatusError
+		res.Message = msg
+		return res, nil
+	}
+	res.Status = backend.HealthStatusOk
+	res.Message = msg
+	return res, nil
 }
 
 // RootHandler returns generic response to unsupported paths
@@ -548,6 +620,12 @@ func (d *Datasource) VLAPIQuery(rw http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		d.logger.Error("Error loading datasource", "error", err)
 		writeError(rw, http.StatusInternalServerError, err)
+		return
+	}
+
+	apiPath := normalizeVLAPIPath(req.URL.Path)
+	if di.shouldFederateVLAPIPath(apiPath) {
+		d.federatedVLAPIQuery(ctx, rw, req, di, fieldsQuery, apiPath)
 		return
 	}
 

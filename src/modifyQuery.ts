@@ -142,6 +142,9 @@ export const addSortPipeToQuery = ({ expr, queryType, direction }: Query, app: C
     return expr;
   }
   const sortPipe = `sort by (_time) ${sortDirection}`;
+  if (!expr || expr.trim() === '') {
+    return sortPipe;
+  }
   return `${expr} | ${sortPipe}`;
 };
 

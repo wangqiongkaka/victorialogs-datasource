@@ -34,18 +34,16 @@ const (
 
 var nowFunc = time.Now
 
-// parseStreamResponse reads data from the reader and collects
-// fields and frame with necessary information
-func parseInstantResponse(reader io.Reader) backend.DataResponse {
+// instantLogRow is one log line from VictoriaLogs NDJSON instant query.
+type instantLogRow struct {
+	Line       string
+	Time       time.Time
+	LabelsJSON json.RawMessage
+}
 
-	labelsField := data.NewFieldFromFieldType(data.FieldTypeJSON, 0)
-	labelsField.Name = gLabelsField
-
-	timeFd := data.NewFieldFromFieldType(data.FieldTypeTime, 0)
-	timeFd.Name = gTimeField
-
-	lineField := data.NewFieldFromFieldType(data.FieldTypeString, 0)
-	lineField.Name = gLineField
+// parseInstantRows parses NDJSON instant query response into rows (used for federated merge).
+func parseInstantRows(reader io.Reader) ([]instantLogRow, error) {
+	var rows []instantLogRow
 
 	br := bufio.NewReaderSize(reader, 64*1024)
 	var parser fastjson.Parser
@@ -58,10 +56,9 @@ func parseInstantResponse(reader io.Reader) backend.DataResponse {
 				continue
 			}
 			if errors.Is(err, io.EOF) {
-				// b can be != nil when EOF is returned, so we need to process it
 				finishedReading = true
 			} else {
-				return newResponseError(fmt.Errorf("cannot read line in response: %s", err), backend.StatusInternal)
+				return nil, fmt.Errorf("cannot read line in response: %s", err)
 			}
 		}
 
@@ -72,20 +69,27 @@ func parseInstantResponse(reader io.Reader) backend.DataResponse {
 		b = bytes.Trim(b, "\n")
 		value, err := parser.ParseBytes(b)
 		if err != nil {
-			return newResponseError(fmt.Errorf("error decode response: %s", err), backend.StatusInternal)
+			return nil, fmt.Errorf("error decode response: %s", err)
 		}
+
+		var lineStr string
+		var rowTime time.Time
+		hasTime := false
+		lineSet := false
 
 		if value.Exists(messageField) {
 			message := value.GetStringBytes(messageField)
-			lineField.Append(string(message))
+			lineStr = string(message)
+			lineSet = true
 		}
 		if value.Exists(timeField) {
 			t := value.GetStringBytes(timeField)
 			getTime, err := utils.GetTime(string(t))
 			if err != nil {
-				return newResponseError(fmt.Errorf("error parse time from _time field: %s", err), backend.StatusInternal)
+				return nil, fmt.Errorf("error parse time from _time field: %s", err)
 			}
-			timeFd.Append(getTime)
+			rowTime = getTime
+			hasTime = true
 		}
 
 		labels := data.Labels{}
@@ -93,19 +97,20 @@ func parseInstantResponse(reader io.Reader) backend.DataResponse {
 			stream := value.GetStringBytes(streamField)
 			stf, err := utils.ParseStreamFields(string(stream))
 			if err != nil {
-				return newResponseError(fmt.Errorf("%s", err), backend.StatusInternal)
+				return nil, err
 			}
 			for _, field := range stf {
 				labels[field.Label] = field.Value
 			}
-			if !value.Exists(messageField) && len(stf) >= 0 {
-				lineField.Append("")
+			if !value.Exists(messageField) {
+				lineStr = ""
+				lineSet = true
 			}
 		}
 
 		obj, err := value.Object()
 		if err != nil {
-			return newResponseError(fmt.Errorf("error get object from decoded response: %s", err), backend.StatusInternal)
+			return nil, fmt.Errorf("error get object from decoded response: %s", err)
 		}
 		obj.Visit(func(key []byte, v *fastjson.Value) {
 			if bytes.Equal(key, []byte(timeField)) ||
@@ -114,40 +119,73 @@ func parseInstantResponse(reader io.Reader) backend.DataResponse {
 				return
 			}
 			fieldName := string(key)
-			value := string(v.GetStringBytes())
-			labels[fieldName] = value
+			val := string(v.GetStringBytes())
+			labels[fieldName] = val
 		})
 
 		d, err := labelsToJSON(labels)
 		if err != nil {
-			return newResponseError(err, backend.StatusInternal)
+			return nil, err
 		}
-		labelsField.Append(d)
+
+		if !lineSet {
+			lineStr = fmt.Sprintf("%s", d)
+		}
+		if !hasTime {
+			rowTime = nowFunc()
+		}
+
+		rows = append(rows, instantLogRow{
+			Line:       lineStr,
+			Time:       rowTime,
+			LabelsJSON: d,
+		})
 	}
 
-	// Grafana expects lineFields to be always non-empty.
-	if lineField.Len() == 0 {
-		for i := 0; i < labelsField.Len(); i++ {
-			label := labelsField.At(i)
-			lineField.Append(fmt.Sprintf("%s", label))
-		}
-	}
+	return rows, nil
+}
 
-	// Grafana expects time field to be always non-empty.
-	if timeFd.Len() == 0 {
-		now := nowFunc()
-		for i := 0; i < lineField.Len(); i++ {
-			timeFd.Append(now)
+func appendFederatedLabelsToRow(raw json.RawMessage, clusterName, instanceURL string) (json.RawMessage, error) {
+	var m data.Labels
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
 		}
+	} else {
+		m = data.Labels{}
+	}
+	m[vlClusterLabel] = clusterName
+	m[vlInstanceURLLabel] = instanceURL
+	return labelsToJSON(m)
+}
+
+func dataResponseFromInstantRows(rows []instantLogRow) backend.DataResponse {
+	timeFd := data.NewFieldFromFieldType(data.FieldTypeTime, len(rows))
+	timeFd.Name = gTimeField
+	lineField := data.NewFieldFromFieldType(data.FieldTypeString, len(rows))
+	lineField.Name = gLineField
+	labelsField := data.NewFieldFromFieldType(data.FieldTypeJSON, len(rows))
+	labelsField.Name = gLabelsField
+
+	for i, row := range rows {
+		timeFd.Set(i, row.Time)
+		lineField.Set(i, row.Line)
+		labelsField.Set(i, row.LabelsJSON)
 	}
 
 	frame := data.NewFrame("", timeFd, lineField, labelsField)
-
-	rsp := backend.DataResponse{}
 	frame.Meta = &data.FrameMeta{}
-	rsp.Frames = append(rsp.Frames, frame)
+	return backend.DataResponse{Frames: data.Frames{frame}}
+}
 
-	return rsp
+// parseStreamResponse reads data from the reader and collects
+// fields and frame with necessary information
+func parseInstantResponse(reader io.Reader) backend.DataResponse {
+	rows, err := parseInstantRows(reader)
+	if err != nil {
+		return newResponseError(err, backend.StatusInternal)
+	}
+	return dataResponseFromInstantRows(rows)
 }
 
 // parseStreamResponse reads data from the reader and collects

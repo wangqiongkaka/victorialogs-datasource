@@ -53,6 +53,14 @@ export function buildStreamExtraFilters(filters: StreamFilterState[]): string {
   return parts.join(' AND ');
 }
 
+/** True when stream filters serialize to a non-empty extra_stream_filters string (executable without LogsQL expr). */
+export function hasExecutableStreamFilters(filters: StreamFilterState[] | undefined): boolean {
+  if (!filters?.length) {
+    return false;
+  }
+  return buildStreamExtraFilters(filters).trim().length > 0;
+}
+
 /**
  * Builds extra_stream_filters string from filters preceding the given index.
  * Used to scope subsequent filter dropdowns by already selected values.

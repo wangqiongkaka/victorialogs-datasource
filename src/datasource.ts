@@ -34,11 +34,12 @@ import { config, DataSourceWithBackend, getGrafanaLiveSrv, getTemplateSrv, Templ
 import { correctMultiExactOperatorValueAll } from './LogsQL/multiExactOperator';
 import { correctRegExpValueAll, doubleQuoteRegExp, isRegExpOperatorInLastFilter } from './LogsQL/regExpOperator';
 import {
-  buildStreamExtraFilters
+  buildStreamExtraFilters,
+  hasExecutableStreamFilters,
 } from './components/QueryEditor/QueryBuilder/components/StreamFilters/streamFilterUtils';
 import QueryEditor from './components/QueryEditor/QueryEditor';
 import { LogLevelRule } from './configuration/LogLevelRules/types';
-import { TEXT_FILTER_ALL_VALUE, VARIABLE_ALL_VALUE } from './constants';
+import { LABEL_VL_INSTANCE_URL, TEXT_FILTER_ALL_VALUE, VARIABLE_ALL_VALUE } from './constants';
 import { escapeLabelValueInSelector } from './languageUtils';
 import LogsQlLanguageProvider from './language_provider';
 import { LOGS_VOLUME_BARS, queryLogsVolume } from './logsVolumeLegacy';
@@ -125,7 +126,12 @@ export class VictoriaLogsDatasource
   query(request: DataQueryRequest<Query>): Observable<DataQueryResponse> {
     const timezoneOffset = formatOffsetDuration(request.timezone, request.range.from.utcOffset());
     const queries = request.targets
-      .filter((q) => q.expr || config.publicDashboardAccessToken !== '')
+      .filter(
+        (q) =>
+          (q.expr?.trim() ?? '') !== '' ||
+          hasExecutableStreamFilters(q.streamFilters) ||
+          config.publicDashboardAccessToken !== ''
+      )
       .map((q) => {
         return {
           ...q,
@@ -195,10 +201,10 @@ export class VictoriaLogsDatasource
   }
 
   filterQuery(query: Query): boolean {
-    if (query.hide || query.expr === '') {
+    if (query.hide) {
       return false;
     }
-    return true;
+    return (query.expr?.trim() ?? '') !== '' || hasExecutableStreamFilters(query.streamFilters);
   }
 
   applyTemplateVariables(target: Query, scopedVars: ScopedVars, adhocFilters?: AdHocVariableFilter[]): Query {
@@ -536,12 +542,29 @@ export class VictoriaLogsDatasource
     return addLabelToQuery('', { key: LABEL_STREAM_ID, value: streamId, operator: '' });
   };
 
+  private getLabelValueFromLogRow(row: LogRowModel, key: string): string | undefined {
+    if (row.labels[key] !== undefined && row.labels[key] !== '') {
+      return row.labels[key];
+    }
+    const transformedLabels: Labels = {};
+    Object.values(row.labels).forEach((label) => {
+      const [k, value] = label.split(':');
+      const cleanedKey = k.trim();
+      transformedLabels[cleanedKey] = value.trim().replace(/"/g, '');
+    });
+    const v = transformedLabels[key];
+    return v !== undefined && v !== '' ? v : undefined;
+  }
+
   private makeLogContextDataRequest = (row: LogRowModel, options?: LogRowContextOptions): DataQueryRequest<Query> => {
     const direction = options?.direction || LogRowContextQueryDirection.Backward;
 
+    const targetInstanceURL = this.getLabelValueFromLogRow(row, LABEL_VL_INSTANCE_URL);
+
     const query: Query = {
       expr: this.prepareLogContextQueryExpr(row),
-      refId: `${REF_ID_STARTER_LOG_CONTEXT_QUERY}${row.dataFrame.refId}-${options?.direction}`
+      refId: `${REF_ID_STARTER_LOG_CONTEXT_QUERY}${row.dataFrame.refId}-${options?.direction}`,
+      ...(targetInstanceURL ? { targetInstanceURL } : {}),
     };
 
     const range = this.createContextTimeRange(row.timeEpochMs, direction);

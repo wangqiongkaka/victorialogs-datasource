@@ -1,9 +1,15 @@
+import { css } from '@emotion/css';
 import React from 'react';
 import { coerce, gte } from 'semver';
 
-import { DataSourcePluginOptionsEditorProps, DataSourceSettings, FeatureToggles } from '@grafana/data';
+import {
+  DataSourcePluginOptionsEditorProps,
+  DataSourceSettings,
+  FeatureToggles,
+  GrafanaTheme2,
+} from '@grafana/data';
 import { config } from '@grafana/runtime';
-import { InlineSwitch, InlineField, DataSourceHttpSettings, Space } from '@grafana/ui';
+import { InlineSwitch, InlineField, DataSourceHttpSettings, Space, useStyles2 } from '@grafana/ui';
 
 import { Options } from '../types';
 
@@ -14,7 +20,10 @@ import { LimitsSettings } from './LimitSettings';
 import { LogLevelRulesEditor } from './LogLevelRules/LogLevelRulesEditor';
 import { LogsSettings } from './LogsSettings';
 import { QuerySettings } from './QuerySettings';
+import { PrimaryClusterRow } from './PrimaryClusterRow';
+import { RemoteClustersSettings } from './RemoteClustersSettings';
 import { TenantSettings } from './TenantSettings';
+import { useClusterHealthProbe } from './useClusterHealthProbe';
 
 const grafanaVersion = coerce(config.buildInfo.version);
 
@@ -32,17 +41,52 @@ const makeJsonUpdater = <T,>(field: keyof Options) =>
 const setMaxLines = makeJsonUpdater('maxLines');
 const setDerivedFields = makeJsonUpdater('derivedFields');
 
+const getHttpSettingsMergeStyles = (theme: GrafanaTheme2) => ({
+  /** Hide built-in HTTP title + URL row; primary URL is edited in PrimaryClusterRow above. */
+  httpSettingsMergedPrimaryUrl: css`
+    section:first-of-type > h3.page-heading {
+      display: none;
+    }
+    section:first-of-type > :nth-child(2) {
+      display: none;
+    }
+  `,
+  httpHeading: css`
+    margin: 0 0 ${theme.spacing(2)};
+  `,
+});
+
 const ConfigEditor = (props: PropsConfigEditor) => {
   const { options, onOptionsChange } = props;
+  const { testingKey, probe, runClusterProbe } = useClusterHealthProbe(options.uid);
+  const styles = useStyles2(getHttpSettingsMergeStyles);
 
   return (
     <>
       <HelpfulLinks />
-      <DataSourceHttpSettings
-        defaultUrl='http://localhost:9428'
-        dataSourceConfig={options}
-        onChange={onOptionsChange}
-        sigV4AuthToggleEnabled={config.sigV4AuthEnabled}
+      <h3 className={`page-heading ${styles.httpHeading}`}>HTTP</h3>
+      <PrimaryClusterRow
+        options={options}
+        onOptionsChange={onOptionsChange}
+        testingKey={testingKey}
+        probe={probe}
+        runClusterProbe={runClusterProbe}
+      />
+      <Space v={1} />
+      <div className={styles.httpSettingsMergedPrimaryUrl}>
+        <DataSourceHttpSettings
+          defaultUrl='http://localhost:9428'
+          dataSourceConfig={options}
+          onChange={onOptionsChange}
+          sigV4AuthToggleEnabled={config.sigV4AuthEnabled}
+        />
+      </div>
+      <Space v={3} />
+      <RemoteClustersSettings
+        {...props}
+        testingKey={testingKey}
+        probe={probe}
+        runClusterProbe={runClusterProbe}
       />
       <AlertingSettings {...props} />
 
