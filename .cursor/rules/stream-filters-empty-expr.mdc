@@ -1,0 +1,3 @@
+# Stream filters + empty LogsQL expr
+
+When the query editor `expr` is empty but **Stream filters** (extra_stream_filters) are used, `addSortPipeToQuery` must still produce valid LogsQL for `/select/logsql/query`. Do not send a bare `sort by (_time) ...` as the only `query` body—prefix with `* |` so VictoriaLogs can apply `extra_stream_filters` correctly.

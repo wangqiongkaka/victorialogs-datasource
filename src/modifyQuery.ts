@@ -142,8 +142,10 @@ export const addSortPipeToQuery = ({ expr, queryType, direction }: Query, app: C
     return expr;
   }
   const sortPipe = `sort by (_time) ${sortDirection}`;
+  // Empty editor must still send a valid LogsQL prefix; `sort by` alone is invalid for /select/logsql/query
+  // when combined with extra_stream_filters (stream filters only + sort).
   if (!expr || expr.trim() === '') {
-    return sortPipe;
+    return `* | ${sortPipe}`;
   }
   return `${expr} | ${sortPipe}`;
 };
