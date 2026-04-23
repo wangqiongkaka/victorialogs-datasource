@@ -23,7 +23,7 @@ import { QueryEditorOptions } from './QueryEditorOptions';
 import QueryEditorVariableRegexpError from './QueryEditorVariableRegexpError';
 import { QueryHintsExample } from './QueryHints';
 import VmuiLink from './VmuiLink';
-import { DEFAULT_QUERY_EXPR, EXPLORE_GRAPH_STYLES } from './constants';
+import { EXPLORE_GRAPH_STYLES } from './constants';
 import { useDefaultExploreGraph } from './hooks/useDefaultExploreGraph';
 import { useLogsSort } from './hooks/usePanelSort';
 import { changeEditorMode, getQueryWithDefaults } from './state';
@@ -80,13 +80,6 @@ const QueryEditor = React.memo<VictoriaLogsQueryEditorProps>((props) => {
     }
     onChange(query);
   };
-
-  useEffect(() => {
-    if (!query.expr && app === CoreApp.Explore) {
-      onChange({ ...query, expr: DEFAULT_QUERY_EXPR });
-      onRunQuery();
-    }
-  }, []);
 
   return (
     <>

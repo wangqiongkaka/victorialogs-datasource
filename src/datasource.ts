@@ -123,6 +123,17 @@ export class VictoriaLogsDatasource
     this.multitenancyHeaders = this.parseMultitenancyHeaders(settingsData.multitenancyHeaders);
   }
 
+  /**
+   * Grafana's Explore default for log datasources is often `*`. Override so new queries start empty
+   * (user runs explicitly); avoids the removed QueryEditor useEffect being the only place this was set.
+   */
+  getDefaultQuery(app: CoreApp): Partial<Query> {
+    if (app === CoreApp.Explore) {
+      return { expr: '' };
+    }
+    return {};
+  }
+
   query(request: DataQueryRequest<Query>): Observable<DataQueryResponse> {
     const timezoneOffset = formatOffsetDuration(request.timezone, request.range.from.utcOffset());
     const queries = request.targets

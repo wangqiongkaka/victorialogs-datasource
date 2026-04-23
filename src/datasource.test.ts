@@ -1,4 +1,4 @@
-import { AdHocVariableFilter } from '@grafana/data';
+import { AdHocVariableFilter, CoreApp } from '@grafana/data';
 import { TemplateSrv } from '@grafana/runtime';
 
 // eslint-disable-next-line jest/no-mocks-import
@@ -22,6 +22,16 @@ describe('VictoriaLogsDatasource', () => {
 
   beforeEach(() => {
     ds = createDatasource(templateSrvStub);
+  });
+
+  describe('getDefaultQuery', () => {
+    it('returns empty expr in Explore', () => {
+      expect(ds.getDefaultQuery?.(CoreApp.Explore)).toEqual({ expr: '' });
+    });
+
+    it('does not override defaults outside Explore', () => {
+      expect(ds.getDefaultQuery?.(CoreApp.Dashboard)).toEqual({});
+    });
   });
 
   describe('When interpolating variables', () => {
