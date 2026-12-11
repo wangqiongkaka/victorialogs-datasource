@@ -1,10 +1,16 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
 )
 
 func Test_federatedSortAndTruncate_descLimit(t *testing.T) {
@@ -67,5 +73,65 @@ func Test_appendFederatedLabelsToRow(t *testing.T) {
 	}
 	if m["a"] != "1" || m[vlClusterLabel] != "c1" || m[vlInstanceURLLabel] != "http://x:9428" {
 		t.Fatalf("got %v", m)
+	}
+}
+
+func Test_federatedStatsQuery_keepsSeriesPerCluster(t *testing.T) {
+	statsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, statsQueryRangePath) {
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"level":"error"},"values":[[1700000000,"3"],[1700000060,"4"]]}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"level":"error"},"value":[1700000000,"7"]}]}}`))
+	})
+	primary := httptest.NewServer(statsHandler)
+	defer primary.Close()
+	withData := httptest.NewServer(statsHandler)
+	defer withData.Close()
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	defer empty.Close()
+
+	jsonData, _ := json.Marshal(map[string]interface{}{
+		"httpMethod":     "GET",
+		"remoteClusters": []map[string]string{{"name": "r1", "url": withData.URL}, {"name": "r2", "url": empty.URL}},
+	})
+	d := NewDatasource()
+	pluginCtx := backend.PluginContext{DataSourceInstanceSettings: &backend.DataSourceInstanceSettings{URL: primary.URL, JSONData: jsonData}}
+
+	for _, qt := range []string{"stats", "statsRange"} {
+		t.Run(qt, func(t *testing.T) {
+			rsp, err := d.QueryData(context.Background(), &backend.QueryDataRequest{
+				PluginContext: pluginCtx,
+				Queries: []backend.DataQuery{{
+					RefID:     "A",
+					TimeRange: backend.TimeRange{From: time.Unix(1700000000, 0), To: time.Unix(1700000600, 0)},
+					JSON:      []byte(`{"expr":"* | stats by (level) count()","queryType":"` + qt + `","intervalMs":60000,"refId":"A"}`),
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := rsp.Responses["A"]
+			if res.Error != nil {
+				t.Fatalf("unexpected error: %v", res.Error)
+			}
+			// Same series from primary and r1 stays as two frames (not summed); empty r2 adds none.
+			if len(res.Frames) != 2 {
+				t.Fatalf("want 2 frames (primary + r1), got %d", len(res.Frames))
+			}
+			got := map[string]string{}
+			for _, f := range res.Frames {
+				l := f.Fields[1].Labels
+				if l["level"] != "error" {
+					t.Fatalf("labels: %v", l)
+				}
+				got[l[vlClusterLabel]] = l[vlInstanceURLLabel]
+			}
+			if got["primary"] != primary.URL || got["r1"] != withData.URL {
+				t.Fatalf("clusters: %v", got)
+			}
+		})
 	}
 }

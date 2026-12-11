@@ -83,21 +83,23 @@ func (di *DatasourceInstance) federatedInstantQuery(ctx context.Context, q *Quer
 
 	resp := dataResponseFromInstantRows(merged)
 	if len(errs) > 0 && di.federatedPartialOk {
-		warn := fmt.Sprintf("partial federated results: %v", errs)
-		if len(resp.Frames) > 0 && resp.Frames[0].Meta == nil {
-			resp.Frames[0].Meta = &data.FrameMeta{}
-		}
-		if len(resp.Frames) > 0 {
-			if resp.Frames[0].Meta.Notices == nil {
-				resp.Frames[0].Meta.Notices = []data.Notice{}
-			}
-			resp.Frames[0].Meta.Notices = append(resp.Frames[0].Meta.Notices, data.Notice{
-				Severity: data.NoticeSeverityWarning,
-				Text:     warn,
-			})
-		}
+		addPartialWarning(&resp, fmt.Sprintf("partial federated results: %v", errs))
 	}
 	return resp
+}
+
+// addPartialWarning attaches a warning notice to the first frame (no-op without frames).
+func addPartialWarning(resp *backend.DataResponse, warn string) {
+	if len(resp.Frames) == 0 {
+		return
+	}
+	if resp.Frames[0].Meta == nil {
+		resp.Frames[0].Meta = &data.FrameMeta{}
+	}
+	resp.Frames[0].Meta.Notices = append(resp.Frames[0].Meta.Notices, data.Notice{
+		Severity: data.NoticeSeverityWarning,
+		Text:     warn,
+	})
 }
 
 func (di *DatasourceInstance) fetchInstantRowsForEndpoint(ctx context.Context, q *Query, baseURL string) ([]instantLogRow, error) {
@@ -162,21 +164,102 @@ func (di *DatasourceInstance) federatedHitsQuery(ctx context.Context, q *Query) 
 
 	resp := backend.DataResponse{Frames: frames}
 	if len(errs) > 0 && di.federatedPartialOk {
-		warn := fmt.Sprintf("partial federated hits: %v", errs)
-		if len(resp.Frames) > 0 {
-			if resp.Frames[0].Meta == nil {
-				resp.Frames[0].Meta = &data.FrameMeta{}
-			}
-			if resp.Frames[0].Meta.Notices == nil {
-				resp.Frames[0].Meta.Notices = []data.Notice{}
-			}
-			resp.Frames[0].Meta.Notices = append(resp.Frames[0].Meta.Notices, data.Notice{
-				Severity: data.NoticeSeverityWarning,
-				Text:     warn,
-			})
-		}
+		addPartialWarning(&resp, fmt.Sprintf("partial federated hits: %v", errs))
 	}
 	return resp
+}
+
+// federatedStatsQuery runs stats/statsRange on every cluster and keeps each cluster's series
+// separate, tagged with vl_cluster/vl_instance_url (values are not summed: avg, quantile,
+// count_uniq etc. are not additive across clusters).
+func (di *DatasourceInstance) federatedStatsQuery(ctx context.Context, q *Query) backend.DataResponse {
+	type fetchResult struct {
+		resultType string
+		series     []Result
+		err        error
+		from       string
+	}
+
+	results := make([]fetchResult, len(di.federatedEndpoints))
+	var wg sync.WaitGroup
+	for i, ep := range di.federatedEndpoints {
+		wg.Add(1)
+		go func(idx int, endpoint clusterEndpoint) {
+			defer wg.Done()
+			qLocal := *q
+			qLocal.url = nil
+			rt, series, err := di.fetchStatsForEndpoint(ctx, &qLocal, endpoint.URL)
+			for j := range series {
+				if series[j].Labels == nil {
+					series[j].Labels = Labels{}
+				}
+				series[j].Labels[vlClusterLabel] = endpoint.Name
+				series[j].Labels[vlInstanceURLLabel] = endpoint.URL
+			}
+			results[idx] = fetchResult{resultType: rt, series: series, err: err, from: endpoint.Name}
+		}(i, ep)
+	}
+	wg.Wait()
+
+	var resultType string
+	var merged []Result
+	var errs []error
+	for _, res := range results {
+		if res.err != nil {
+			errs = append(errs, fmt.Errorf("cluster %q: %w", res.from, res.err))
+			continue
+		}
+		if len(res.series) == 0 {
+			continue
+		}
+		if resultType == "" {
+			resultType = res.resultType
+		} else if res.resultType != resultType {
+			errs = append(errs, fmt.Errorf("cluster %q: result type %q differs from %q", res.from, res.resultType, resultType))
+			continue
+		}
+		merged = append(merged, res.series...)
+	}
+
+	if len(errs) > 0 && (!di.federatedPartialOk || len(merged) == 0) {
+		return newResponseError(fmt.Errorf("federated stats: %v", errs), backend.StatusInternal)
+	}
+	if len(merged) == 0 {
+		return backend.DataResponse{Frames: data.Frames{}}
+	}
+
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return newResponseError(err, backend.StatusInternal)
+	}
+	resp := statsDataResponse(&Response{Data: Data{ResultType: resultType, Result: raw}}, q)
+	if len(errs) > 0 && resp.Error == nil {
+		addPartialWarning(&resp, fmt.Sprintf("partial federated stats: %v", errs))
+	}
+	return resp
+}
+
+func (di *DatasourceInstance) fetchStatsForEndpoint(ctx context.Context, q *Query, baseURL string) (string, []Result, error) {
+	r, err := di.datasourceQueryWithURL(ctx, q, false, baseURL)
+	if err != nil {
+		return "", nil, err
+	}
+	if r == nil {
+		return "", nil, nil
+	}
+	defer func() { _ = r.Close() }()
+
+	var rs Response
+	if err := json.NewDecoder(r).Decode(&rs); err != nil {
+		return "", nil, fmt.Errorf("failed to decode body response: %w", err)
+	}
+	var series []Result
+	if len(rs.Data.Result) > 0 {
+		if err := json.Unmarshal(rs.Data.Result, &series); err != nil {
+			return "", nil, fmt.Errorf("failed to decode stats result: %w", err)
+		}
+	}
+	return rs.Data.ResultType, series, nil
 }
 
 func (di *DatasourceInstance) fetchHitsForEndpoint(ctx context.Context, q *Query, baseURL string) (*HitsResponse, error) {

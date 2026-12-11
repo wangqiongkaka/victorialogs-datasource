@@ -479,6 +479,9 @@ func (di *DatasourceInstance) query(ctx context.Context, q *Query) backend.DataR
 	if di.shouldFederateHits(q) {
 		return di.federatedHitsQuery(ctx, q)
 	}
+	if di.shouldFederateStats(q) {
+		return di.federatedStatsQuery(ctx, q)
+	}
 
 	r, err := di.datasourceQuery(ctx, q, false)
 	if err != nil {
@@ -531,6 +534,16 @@ func (di *DatasourceInstance) shouldFederateHits(q *Query) bool {
 		return false
 	}
 	return q.QueryType == QueryTypeHits
+}
+
+func (di *DatasourceInstance) shouldFederateStats(q *Query) bool {
+	if q.TargetInstanceURL != "" {
+		return false
+	}
+	if len(di.federatedEndpoints) < 2 {
+		return false
+	}
+	return q.QueryType == QueryTypeStats || q.QueryType == QueryTypeStatsRange
 }
 
 func checkAlertingRequest(headers map[string]string) (bool, error) {

@@ -309,6 +309,10 @@ func parseStatsResponse(reader io.Reader, q *Query) backend.DataResponse {
 		err = fmt.Errorf("failed to decode body response: %w", err)
 		return newResponseError(err, backend.StatusInternal)
 	}
+	return statsDataResponse(&rs, q)
+}
+
+func statsDataResponse(rs *Response, q *Query) backend.DataResponse {
 	rs.ForAlerting = q.ForAlerting
 
 	frames, err := rs.getDataFrames()
